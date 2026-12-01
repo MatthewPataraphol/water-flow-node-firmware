@@ -11,7 +11,8 @@ if not compiler:
     raise SystemExit("Set CC to a GCC-compatible host C compiler or install gcc.")
 with tempfile.TemporaryDirectory(prefix="flow-node-tests-") as directory:
     suites = {
-        "test_pipeline": ("event_storage.c", "flow_state.c", "flow_types.c", "sensor_line_parser.c"),
+        "test_pipeline": ("event_storage.c", "flow_state.c", "flow_types.c", "sensor_line_parser.c",
+                          "flow_classifier.c", "../third_party/kissfft/kiss_fft.c"),
         "test_mqtt": ("mqtt_manager.c", "flow_types.c"),
     }
     def run_suite(name, sources, defines=(), test_source=None):
@@ -19,9 +20,10 @@ with tempfile.TemporaryDirectory(prefix="flow-node-tests-") as directory:
         subprocess.run([
             compiler, "-std=c11", "-Wall", "-Wextra", "-Werror",
             "-I", str(root / "tests/host/include"), "-I", str(root / "main"),
+            "-I", str(root / "third_party/kissfft"),
             *defines,
             str(root / "tests/host" / ((test_source or name) + ".c")),
-            *[str(root / "main" / source) for source in sources],
+            *[str(root / "main" / source) for source in sources], "-lm",
             "-o", str(output),
         ], check=True)
         subprocess.run([str(output)], check=True)
@@ -29,7 +31,17 @@ with tempfile.TemporaryDirectory(prefix="flow-node-tests-") as directory:
     for name, sources in suites.items():
         run_suite(name, sources)
 
-    run_suite("test_uart_pins", ("sensor_uart.c",), ("-DCONFIG_IDF_TARGET_ESP32=1",))
+    run_suite("test_uart_pins", ("sensor_uart.c", "board_pins.c"), ("-DCONFIG_IDF_TARGET_ESP32=1",))
+    run_suite("test_classifier", ("flow_classifier.c", "../third_party/kissfft/kiss_fft.c"))
+    run_suite("test_acquisition_timing", ("acquisition_timing.c",))
+    run_suite("test_iis3dwb", ("iis3dwb.c", "board_pins.c", "acquisition_timing.c"), ("-DCONFIG_IDF_TARGET_ESP32=1",))
+    for profile, options in {"single": ("-DTEST_ACCEL_SINGLE=1",), "dual": (),
+                             "dual_uncorrected": ("-DTEST_ACCEL_NO_CORRECTION=1",)}.items():
+        run_suite("accelerometer_" + profile,
+                  ("sensor_accelerometer.c", "acquisition_clock.c", "acquisition_timing.c",
+                   "flow_classifier.c", "flow_types.c", "../third_party/kissfft/kiss_fft.c"),
+                  ("-include", str(root / "tests/host/include/accelerometer_test_config.h"), *options),
+                  test_source="test_accelerometer")
 
     auth_profiles = {
         "personal": (),

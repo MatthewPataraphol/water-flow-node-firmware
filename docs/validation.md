@@ -1,5 +1,10 @@
 # Validation record
 
+For the current acquisition timing fix, expanded build matrix and hardware
+limits, see [Real-time acquisition overrun fix](#real-time-acquisition-overrun-fix-december-1-2026)
+and the [timing investigation / next hardware test](acquisition-timing.md).
+Earlier entries record validation at their stated dates.
+
 Validated October 28, 2026 with the installed ESP-IDF **5.5.6**, its Python 3.13
 environment, Xtensa GCC 14.2.0, CMake 3.30.2 and Ninja 1.12.1. All profiles target
 **esp32**, use **8 MB** flash, custom `partitions.csv` and project version **0.1.0**.
@@ -244,3 +249,363 @@ Changed files: `main/sensor_uart.c`, `main/sensor_uart.h`, `main/CMakeLists.txt`
 `tests/run_host_tests.py`, `tests/host/test_uart_pins.c`,
 `tests/host/include/esp_err.h`, `tests/host/include/driver/gpio.h`,
 `tests/host/include/esp_efuse.h`, and `tests/host/include/soc/efuse_defs.h`.
+
+## Integrated SPI accelerometer sensing (December 1, 2026)
+
+Implemented in the existing local ESP-IDF repository, starting from clean
+`main` at `7c57c394821889c8b714c657da018e69044c744f`. No sensing-team files were
+modified, no commit/push was made, and no board was flashed or NVS erased.
+The real local sdkconfig is preserved; only isolated fake build profiles are used.
+
+### Algorithm and dependencies
+
+Primary reference: [`Sopita04/Water-Runtime-Accelerometer`,
+`src/RefrenceThreshold_Current/Arduino`](https://github.com/Sopita04/Water-Runtime-Accelerometer/blob/74afaf78788432f93c1ca1f55ceb14be04b3506f/src/RefrenceThreshold_Current/Arduino),
+commit `74afaf78788432f93c1ca1f55ceb14be04b3506f` (current dual-sensor version).
+The native C implementation preserves the reference mean removal, symmetric
+Hamming window, unscaled FFT, one-sided band-power normalization, Nyquist
+handling, XYZ summation, reference power subtraction/clamp, strict hysteresis
+and three-window confirmation. Thresholds remain experimental: ON=10000 micro-g,
+OFF=7000 micro-g, N=256, Fs=2000 Hz, inclusive band 150–1000 Hz, scale=1.0.
+
+KISS FFT 131.1.0 C subset is vendored at commit
+`8f47a67f595a6641c566087bf5277034be64f24d`, with BSD-3-Clause copyright/license.
+It has no Arduino or ESP-IDF-version-specific API dependencies; the same float
+implementation is compiled by host GCC and the ESP32 toolchain. Plans and
+out-of-place buffers allocate once. Only powers of two 128–1024 are accepted,
+avoiding KISS FFT's generic-radix/in-place temporary-allocation paths.
+The upstream source and license are linked in `third_party/kissfft/README.md`.
+
+Differences from the Arduino implementation:
+
+- Native SPI2 GPIO-matrix driver, independent hardware CS, mode 0 / 1 MHz;
+  no Arduino framework, ArduinoFFT, Serial1 or separate UART transmitter.
+- Float FFT instead of double; independent double DFT comparisons check the
+  numerical result on identical synthetic inputs, with 2e-5 relative tolerance
+  plus 2e-10 absolute tolerance on band power.
+- A blocking high-resolution timer notification replaces unrestricted busy
+  waiting. Every sample deadline and interval is checked; invalid windows reset
+  confirmation and submit nothing. FFT/logging and a one-tick yield create gaps.
+- Read-only identity/config verification, sensor reset, explicit XYZ/I2C-disable,
+  fresh-data/clipping checks and bounded retry replace the permanent startup halt.
+  Dual mode requires both sensors even when correction is disabled.
+- Valid classifications submit to the existing state task at the last sample's
+  monotonic time. Backpressure retains state/time and stops later acquisition.
+  Existing NVS, QoS1 PUBACK removal, TLS, SNTP and telemetry formats are unchanged.
+
+Register settings verified against the
+[IIS3DWB DS12569 Rev 8 datasheet](https://www.st.com/resource/en/datasheet/iis3dwb.pdf):
+WHO_AM_I=0x7b, CTRL1_XL=0xa2, CTRL3_C=0x44, CTRL4_C=0x04,
+CTRL6_C=0x00, CTRL8_XL=0x40. A 200 ms filter-settling wait follows configuration.
+The native ODR is about 26.667 kHz and the preserved LPF2 cutoff is ODR/20,
+about 1333 Hz. This exceeds host Nyquist at 2 kHz and can alias. The host does
+not consume/decimate the native FIFO. Future FIFO acquisition with a designed
+anti-alias filter, or lower LPF2/reduced band plus recalibration, remains hardware
+work. The README explains why ODR/45 (~593 Hz) changes the existing useful band.
+
+### Wiring and configuration
+
+Verified against the [Adafruit Feather V2 pinout](https://learn.adafruit.com/adafruit-esp32-feather-v2/pinouts)
+and [ESP32-PICO package mappings](https://www.espressif.com/sites/default/files/documentation/esp32-pico-v3-02_datasheet_en.pdf).
+
+| Signal | GPIO | Feather physical label | Single | Dual |
+| --- | ---: | --- | --- | --- |
+| SCK | 5 | SCK | Pipe SPC/SCK | Shared with reference |
+| MOSI | 19 | MO | Pipe SDI | Shared with reference |
+| MISO | 21 | MI | Pipe SDO | Shared with reference |
+| Pipe CS | 33 | D33 / 33 | Pipe CS | Pipe CS |
+| Reference CS | 27 | D27 / 27 | Unused | Reference CS |
+| Power | — | 3V | 3.3 V-compatible supply | Both sensors |
+| Ground | — | GND | Common ground | Both sensors |
+
+INT1/INT2 are unused; use the sensor/breakout manufacturer's supply/decoupling
+requirements. Do not externally force SCK/GPIO5 low at reset (boot strap).
+SPI blocks console/memory/unavailable pins, all overlaps, input-only outputs,
+onboard-device pins and flash-voltage strap GPIO12. UART GPIO7/8 behavior is
+preserved using the shared package-aware helper and all existing pin tests.
+
+Exact menu path: `Water flow node > Sensor source > SPI: integrated IIS3DWB
+accelerometer sensing`, then `Water flow node > SPI accelerometer settings >
+Accelerometer configuration > Single accelerometer (pipe)` or
+`Dual accelerometers (pipe and background reference)`. Defaults are the wiring
+above, 1 MHz, 2000 Hz, 256 samples, 150/1000 Hz, 10000/7000 micro-g RMS,
+3 windows; dual correction enabled, scale 1000 thousandths. Diagnostics are off
+by default, with a five-second interval when enabled. The README lists every
+Kconfig symbol, units, calibration procedure and manual build/flash/monitor command.
+
+Startup rejects invalid ON/OFF relationships, unsupported FFT sizes, empty or
+invalid/Nyquist-exceeding bands, and sample rates outside 1000–2000 Hz or not
+dividing 1000000 into integer microseconds. Kconfig hides irrelevant settings;
+MOCK remains the default and all existing Wi-Fi symbols remain intact.
+
+### Tests
+
+Before changes: all **23** existing groups/profiles passed. After changes,
+the runner builds actual C with `-std=c11 -Wall -Wextra -Werror`, using
+deterministic fakes for ESP-IDF/FreeRTOS interfaces. Coverage comprises:
+
+| Suite | Groups / profiles | Checks |
+| --- | ---: | --- |
+| State/NVS/parser | 8 | Existing 7 plus synthetic FFT results through real queue/NVS, duplicate filtering and retained backpressured timestamp |
+| MQTT | 4 | Existing reconnect, gating, PUBACK, callback overflow, outbox and heartbeat fault tests |
+| UART pins | 4 | Existing PICO GPIO7/8 and conservative fallback/direction/reserved-pin checks |
+| Wi-Fi authentication | 8 | Existing Personal and Enterprise behavior and failure cleanup |
+| Classifier | 8 | Invalid configuration, four FFT lengths, DC/Hamming normalization, XYZ, in/out-of-band signals, peak, Nyquist, non-bin-centered leakage, correction/clamp/disable, strict hysteresis, confirmation, invalid data |
+| IIS3DWB driver | 3 | Real driver SPI protocol, pins, signed conversion, WHO/config, missing/floating/clipped data, bus/device/reset failures and cleanup |
+| Accelerometer task | 27 | 9 each in single, dual and correction-disabled dual: timed acquisition, startup recovery, missing sensor, required-sensor failure, missed timer notifications, excessive wake/read-completion jitter, slow SPI and exact state/time backpressure |
+
+The final host suites finished with **62 passing groups/profiles**. Host timing
+is simulated, not a measurement of ESP32 execution time. The independent DFT
+oracle evaluates the reference formulas; it does not run the
+Arduino sketch/framework or certify a physical sensor/flow calibration.
+
+### Build matrix
+
+Run in an exported ESP-IDF 5.5.6 shell:
+
+```powershell
+python tests/run_host_tests.py
+$env:IDF_PY_BUILD_JOBS = "1"
+python tests/build_matrix.py
+```
+
+The script creates separate ignored `sdkconfig.local.matrix-*` and
+`build-matrix-*` paths. Fixtures `sdkconfig.ci` and
+`tests/sdkconfig.enterprise-ci` contain only deliberately nonfunctional build
+credentials. The real sdkconfig hash is checked before/after. Logs and result
+JSON stay ignored. All profiles use esp32 / 8 MB flash and the existing 2 MB
+factory application partition. No physical networking or sensing is claimed.
+The executed matrix used two compiler jobs and an optional workspace-local
+ccache (`build-cache/ccache`); the initial SPI build used one job. The command
+above defaults to one job for machines with limited commit memory.
+
+Final matrix exit code **0**, all seven profiles passed, with **zero compiler or
+CMake warnings**. Each binary also passed ESP-IDF's application partition size
+check. The build runner verified the actual generated target/auth/source symbols,
+synthetic credential assignments, UART values and SPI/classification defaults.
+
+| Profile | Application bytes | Hex | Fits 2 MB |
+| --- | ---: | --- | --- |
+| MOCK + Personal | 963120 | `0xeb230` | Yes |
+| MOCK + Enterprise | 998112 | `0xf3ae0` | Yes |
+| UART + Personal | 983600 | `0xf0230` | Yes |
+| UART + Enterprise | 1018608 | `0xf8af0` | Yes |
+| Single SPI + Personal | 1009632 | `0xf67e0` | Yes |
+| Dual SPI + Personal | 1010400 | `0xf6ae0` | Yes |
+| Dual SPI + Enterprise | 1045584 | `0xff450` | Yes |
+
+ELF symbol inspection confirmed full Wi-Fi, SNTP and ThingsBoard TLS code in
+every profile, including `esp_wifi_connect`, `esp_netif_sntp_init`,
+`esp_crt_bundle_attach` and `esp_mqtt_client_enqueue`. Enterprise profiles include
+PEAP setup/enterprise-enable APIs. SPI ELFs include the native driver, classifier,
+KISS FFT and high-resolution timer; UART ELFs include the UART driver and the
+shared pin guard. This checks linkage, not physical connectivity.
+
+The final SPI builds' static DRAM data/BSS sizes are 42552 bytes (Personal,
+single or dual) and 42712 bytes (dual Enterprise). IRAM sections are 106608 bytes
+(single) and 106664 bytes (dual). Runtime allocations are additional, as below.
+The actual local sdkconfig remained byte-for-byte unchanged. Generated configs,
+ownership/hash records, binaries, logs and results remain ignored; no real
+credentials or machine-specific paths were found in the 37 changed/new files.
+
+### Runtime considerations and remaining hardware validation
+
+The task uses priority 5, core 1 (core 0 on unicore) and a 6144-byte stack.
+At default N=256, persistent sensor/classifier buffers need about 11 KB single
+or 14 KB dual plus stack/TCB/driver/timer overhead; no PSRAM initialization is
+required. N=1024 dual buffers need about 54 KB before the task stack. Every
+window reuses all allocations. Status+XYZ wire time for two sensors is at least
+144 us at 1 MHz, leaving 356 us of each 500 us period for driver/scheduling work.
+This is a wire-time budget, not measured CPU utilization or guaranteed timing.
+The final single-SPI Personal ELF contains 42552 bytes of `.dram0.data` plus
+`.dram0.bss`, and 106608 bytes of IRAM vectors/text/end marker. These are linked
+static sections, not total runtime RAM consumption; task stacks, Wi-Fi/TLS,
+driver state and the sensor's persistent heap allocations are additional.
+Diagnostics report actual acquisition/FFT durations, maximum lateness/pair-read
+duration, stack high-water free bytes and free heap, outside acquisition.
+
+Sampling rejects absolute lateness or interval jitter above one-quarter period,
+including each sensor's read-completion intervals and drift from its first read,
+coalesced/missing notifications, or read completion at/after the next deadline.
+Read-completion times bound host latency, not the sensor's native sample phase.
+Invalid windows are counted and never classified. Sensor faults retry without
+rebooting; three consecutive bad-data windows reinitialize both devices after
+a five-second delay. Timing faults skip windows without sensor-reset churn.
+Confirmed observations wait through state-queue backpressure with their original
+timestamps; nothing later overtakes them. No transitions can be observed while
+sampling is suspended or hardware is unavailable, and pending RAM is not durable.
+
+Still required on the physical Feather V2:
+
+1. Verify supply integrity, WHO/readback, GPIO routing and CS/SCK timing on both
+   devices, signed acceleration/orientation, sensor attachment and saturation.
+2. Measure actual sample intervals, sequential sensor skew, max read/FFT time,
+   CPU utilization, free heap and stack margin with continuous Wi-Fi/MQTT/TLS,
+   Enterprise reconnects, SNTP, heartbeats and NVS writes/flash erases.
+3. Check that enough complete windows meet the 125 us jitter/lateness limit at
+   2 kHz. If not, improve acquisition scheduling/FIFO/filtering using measurements.
+4. Measure below/inside/above-band excitation and aliasing; compare the mounted
+   single/dual sensors against known water flow and external vibration.
+5. Calibrate ON/OFF/confirmation/reference scale across temperature and flow
+   rates; verify recovery, unplugged reference, queue saturation and network loss
+   produce no fabricated states or discarded confirmed observations.
+6. Verify offline event timestamps, reboot replay/PUBACK removal and heartbeats
+   with the integrated task active. The pre-SNTP reboot limitation still applies.
+
+Power improvements such as FIFO/interrupt batching, coordinated radio duty
+cycling and sleep are future work; continuous sensing/networking remains active.
+
+### Changed files and responsibilities
+
+| Files | Responsibility |
+| --- | --- |
+| `main/sensor_accelerometer.c/.h` | Sensor task, timing, recovery, diagnostics, state submission |
+| `main/iis3dwb.c/.h` | SPI2 driver, board SPI validation, sensor register/XYZ checks |
+| `main/flow_classifier.c/.h` | Config validation, FFT power and hysteresis |
+| `main/board_pins.c/.h`, `main/sensor_uart.c` | Shared package guard, unchanged UART protection/behavior |
+| `main/CMakeLists.txt`, `main/Kconfig.projbuild` | Native driver/FFT compilation and mode-specific configuration |
+| `third_party/kissfft/` | Pinned C FFT subset, provenance, copyright and BSD license |
+| `tests/run_host_tests.py`, `tests/host/test_classifier.c`, `test_iis3dwb.c`, `test_accelerometer.c`, `test_pipeline.c` | New numerical, driver, task and real pipeline tests |
+| `tests/host/include/driver/spi_master.h`, `driver/gpio.h`, `esp_system.h`, `esp_timer.h`, `esp_err.h`, `freertos/FreeRTOS.h`, `freertos/task.h`, `accelerometer_test_config.h` | Minimal deterministic hardware/RTOS fakes |
+| `tests/build_matrix.py`, `tests/sdkconfig.accelerometer`, `tests/sdkconfig.accelerometer-dual`, `tests/sdkconfig.enterprise-ci` | Isolated reproducible seven-profile builds with fake credentials |
+| `README.md`, `docs/validation.md` | Architecture, wiring, menuconfig, commands, sources and validation limits |
+
+## Real-time acquisition overrun fix (December 1, 2026)
+
+This follow-up responds to the user's real hardware report: both sensors and
+networking initialize successfully, but the previous implementation rejected
+approximately 13 windows/s at 1 MHz SPI or 11.8/s at 4 MHz with a 160 MHz CPU.
+Communication errors remained zero. These observations are user-supplied;
+**the new implementation has not been run/timed on physical hardware here**.
+See [the complete timing investigation](acquisition-timing.md) for verified
+defects versus hypotheses, timeout paths, metric definitions and exact next tests.
+
+Changes are confined to acquisition, its necessary build/configuration support,
+tests and documentation. The pre-fix uncommitted integration was preserved before
+editing. Existing classifier math, sensor settings, pins, UART, Wi-Fi, SNTP,
+MQTT/TLS, NVS/history, telemetry, battery and partitions remain unchanged. The
+current real local sdkconfig (4 MHz SPI / 160 MHz CPU) is preserved byte-for-byte.
+No flash, NVS erase, commit, push or history rewrite was performed.
+
+### Verified defects and implementation changes
+
+The old first-deadline epoch preceded IDF's actual timer epoch. A nonblocking
+`esp_timer_stop()` could also race an already-running callback on CPU0, producing
+a stale notification after CPU1's drain. Its generic timeout code combined several
+failure modes, and detailed diagnostics depended on obtaining a valid window.
+The supplied logs do not identify which defect/latency dominated on hardware.
+Queued short SPI transfers and task-dispatched CPU0 timer notifications added
+scheduling dependencies. Wi-Fi, task preemption, NVS/flash/cache delays and actual
+SPI latency remain measurable hypotheses, rather than claimed hardware findings.
+
+The new CPU1 priority-20 task registers a GPTimer level-2 ISR on its own core.
+A 1 MHz free-running counter supplies absolute one-shot deadlines. The ISR
+only captures metadata/notifies the task. Alarms are disarmed during FFT,
+logging, recovery and backpressure; stale work is drained at window boundaries,
+and unexpected active-window tokens are rejected. Late samples are never read
+in catch-up bursts. Deadline/interval/phase validation retains its 125 us limit
+at 2 kHz, with separate whole-window and notification wait timeouts.
+
+Native polling SPI replaces queued interrupt transfers. The same six-byte XYZ
+burst and fresh-data checks remain. Device reservations cover only that device's
+status+XYZ pair and are released before changing chip selects, including errors.
+Statistics distinguish actual SPI timeout/errors from measurement timing faults.
+All averages/maxima, attempt/valid/invalid percentages and complete sample counts
+are logged outside acquisition, including when every attempt fails.
+
+New menuconfig settings are `FLOW_ACCEL_TASK_PRIORITY` (20, range 6–21) and
+`FLOW_ACCEL_TIMING_DIAGNOSTICS` (enabled with diagnostics). SPI selection
+automatically selects GPTimer cache-safe ISR/control placement in IRAM; ISR
+context allocates internal RAM. FreeRTOS functions retain their default IRAM
+placement. No CPU-frequency change is applied to the real configuration.
+
+### Host tests
+
+Before the timing changes: **62** host groups/profiles passed. After the changes:
+**100** groups/profiles passed with `-std=c11 -Wall -Wextra -Werror`, exit **0**.
+
+| Suite | Groups/profiles | Scope |
+| --- | ---: | --- |
+| Existing state/NVS/parser | 8 | Includes classifier through real state queue/NVS and timestamp-preserving backpressure |
+| Existing MQTT | 4 | TLS/SNTP gates, reconnect, PUBACK, replay/outbox and heartbeat behavior |
+| Existing UART GPIO | 4 | GPIO7/8, package/reserved/direction/overlap validation |
+| Existing Wi-Fi auth | 8 | Personal and Enterprise modes, limits, credentials/cleanup |
+| Existing classifier | 8 | Unchanged numerical DFT/FFT normalization, bands, XYZ, reference/hysteresis/invalid data |
+| SPI driver | 4 | Polling protocol, signed XYZ, sensor faults, per-device reservation/release and transaction metrics |
+| Pure acquisition timing | 4 | Deadline/tolerance/window edges, interval/phase drift, counters/percentages/frequency and reason classification |
+| Actual clock/task/classifier | 60 | 20 each in single, dual and correction-disabled dual: startup, sensor/clock recovery, SPI timeouts, ISR gating, latency, missed/lost/stale work, window limits, read jitter, FFT gaps, initialization phase, fast notification, exact backpressure, metrics and 32-bit token wrap |
+
+The fake clock also verifies that latency maxima include a delivered IRQ/task
+wake beyond the full window budget, and that already-expired alarm arming is
+counted separately. No production test hooks or copied scheduling implementation
+replace the real task/clock functions. Tests do not simulate actual CPU load,
+cache/flash stalls, interrupt nesting, RF, or real sensor signals.
+
+### ESP-IDF build matrix
+
+ESP-IDF 5.5.6 / esp32, 8 MB flash, existing 2 MB factory application partition.
+Separate ignored local configs use only explicitly nonfunctional credentials.
+The helper verifies generated auth/source/pin/rate/threshold/priority/timer flags
+and CPU frequency, and hashes the real sdkconfig before/after. Builds use four
+jobs and a workspace-local compiler cache on this machine; one job remains the
+portable default for machines with limited commit memory.
+
+```powershell
+python tests/run_host_tests.py
+python tests/build_matrix.py
+```
+
+Final matrix exit **0**: all **9** profiles passed, with **zero compiler or CMake
+warnings**, no profile-setting mismatches and successful IDF partition-size checks.
+
+| Profile | SPI / CPU MHz | Application bytes | Fits 2 MB |
+| --- | --- | ---: | --- |
+| MOCK + Personal | — / 160 | 963120 | Yes |
+| MOCK + Enterprise | — / 160 | 998112 | Yes |
+| UART + Personal | — / 160 | 983600 | Yes |
+| UART + Enterprise | — / 160 | 1018608 | Yes |
+| Single SPI + Personal | 1 / 160 | 1020256 | Yes |
+| Dual SPI + Personal | 1 / 160 | 1022368 | Yes |
+| Dual SPI + Enterprise | 1 / 160 | 1057552 | Yes |
+| Dual SPI + Personal, 4 MHz comparison | 4 / 160 | 1022368 | Yes |
+| Dual SPI + Personal, 240 MHz comparison | 4 / 240 | 1022368 | Yes |
+
+ELF inspection confirms full Wi-Fi/SNTP/ThingsBoard TLS code in every profile,
+Enterprise enable code where selected, and native GPTimer/polling/classification
+functions in SPI images. The actual `alarm_fired` callback,
+`xTaskGenericNotifyFromISR` and `gptimer_get_raw_count` symbols are in IRAM in
+every SPI profile. Single-SPI static DRAM data/BSS is 42624 bytes, IRAM 110392;
+dual Personal uses DRAM 42624 / IRAM 110448, and dual Enterprise uses DRAM
+42792 / IRAM 110448. These figures exclude runtime heap, task stacks and driver
+allocations. They do not measure CPU utilization or sampling jitter.
+
+The real sdkconfig hash and all unrelated pre-existing main-module, portable
+default and partition-file hashes match the pre-fix snapshot. All generated
+build configurations, logs, binaries, ownership records and the pre-fix snapshot
+remain ignored. No real credentials or machine-specific paths were added.
+
+### Files changed by this follow-up
+
+- `main/acquisition_clock.c/.h`: owner-core GPTimer and ISR-safe one-shot scheduling.
+- `main/acquisition_timing.c/.h`: pure validation, reason categories and statistics.
+- `main/sensor_accelerometer.c`: optimized acquisition, reporting, diagnostics and recovery.
+- `main/iis3dwb.c/.h`: polling transfers, correct alternating-device reservations, SPI timing.
+- `main/Kconfig.projbuild`, `main/CMakeLists.txt`: timing/priority controls and native GPTimer dependency.
+- `tests/host/test_accelerometer.c`, `test_acquisition_timing.c`, `test_iis3dwb.c`:
+  fault/timing/regression tests against the actual C implementations.
+- `tests/host/include/driver/gptimer.h`, `driver/spi_master.h`, `esp_attr.h`,
+  `esp_heap_caps.h`, `freertos/task.h`, `freertos/FreeRTOS.h`,
+  `accelerometer_test_config.h`: focused hardware/RTOS fakes.
+- `tests/run_host_tests.py`, `tests/build_matrix.py`, `tests/sdkconfig.spi-4mhz`,
+  `tests/sdkconfig.cpu240`: extended test/build profiles.
+- `README.md`, `docs/acquisition-timing.md`, `docs/validation.md`: current design,
+  findings, diagnostic interpretation, limitations and manual hardware commands.
+
+Physical validation must still establish that valid windows are sustained while
+Wi-Fi/MQTT, NVS writes/replay and heartbeats run, and quantify invalid-window
+frequency, timing distribution, stack/heap margin and CPU utilization. The next
+comparison starts at the user's working 4 MHz SPI / 160 MHz CPU, then optionally
+compares 240 MHz without changing the algorithm. The native-ODR aliasing and
+sequential-sensor limitations remain. FIFO/filtering/resampling is documented as
+a separate next design if software-timed acquisition is still insufficient;
+it has not silently replaced the requested 2 kHz algorithm.

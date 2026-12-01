@@ -96,7 +96,9 @@ config FLOW_SENSOR_UART
     bool "UART: temporary FLOW/NO_FLOW line protocol"
 
 config FLOW_SENSOR_ACCELEROMETER
-    bool "SPI accelerometer interface (not implemented)"
+    bool "SPI: integrated IIS3DWB accelerometer sensing"
+    select GPTIMER_ISR_CACHE_SAFE
+    select GPTIMER_CTRL_FUNC_IN_IRAM
 
 endchoice
 
@@ -134,6 +136,164 @@ config FLOW_UART_BAUD
     depends on FLOW_SENSOR_UART
     range 1200 921600
     default 115200
+
+menu "SPI accelerometer settings"
+    depends on FLOW_SENSOR_ACCELEROMETER
+
+choice FLOW_ACCEL_CONFIGURATION
+    prompt "Accelerometer configuration"
+    default FLOW_ACCEL_SINGLE
+
+config FLOW_ACCEL_SINGLE
+    bool "Single accelerometer (pipe)"
+
+config FLOW_ACCEL_DUAL
+    bool "Dual accelerometers (pipe and background reference)"
+
+endchoice
+
+config FLOW_SPI_SCK_GPIO
+    int "SPI SCK GPIO (Feather SCK)"
+    range 0 33
+    default 5
+
+config FLOW_SPI_MOSI_GPIO
+    int "SPI MOSI GPIO (Feather MO)"
+    range 0 33
+    default 19
+
+config FLOW_SPI_MISO_GPIO
+    int "SPI MISO GPIO (Feather MI)"
+    range 0 39
+    default 21
+
+config FLOW_SPI_PIPE_CS_GPIO
+    int "Pipe accelerometer CS GPIO (Feather D33)"
+    range 0 33
+    default 33
+    help
+        SPI2 uses the GPIO matrix, not generic ESP32 default SPI pins.
+        Outputs must be output-capable and all signals must be distinct.
+        Only Feather V2 exposed header GPIOs are accepted; console 1/3,
+        flash 6/11, PSRAM 9/10, unavailable 16/17/18/23 and onboard devices
+        are blocked. GPIO12 is blocked because of its flash-voltage strap.
+        GPIO5 is a boot strap: do not externally force it low at reset.
+        Feather RX7/TX8 remain available on detected ESP32-PICO-V3-02.
+
+config FLOW_SPI_REFERENCE_CS_GPIO
+    int "Reference accelerometer CS GPIO (Feather D27)"
+    depends on FLOW_ACCEL_DUAL
+    range 0 33
+    default 27
+
+config FLOW_SPI_CLOCK_HZ
+    int "SPI clock frequency (Hz, mode 0)"
+    range 1000000 10000000
+    default 1000000
+    help
+        Reference default stays 1 MHz. Short polling transfers reduce context
+        switches; use 4 MHz for the next dual-sensor hardware timing test if
+        your wiring/sensors support it. Do not change the detection sample rate.
+
+config FLOW_ACCEL_SAMPLE_HZ
+    int "Software sampling frequency (Hz)"
+    range 1000 2000
+    default 2000
+    help
+        Must divide 1000000 exactly (integer microsecond period). Maximum
+        2000 Hz bounds acquisition load; timing is verified for every window.
+        IIS3DWB internal ODR is fixed about 26667 Hz. LPF2 remains ODR/20
+        (about 1333 Hz), as in the reference; this is NOT an anti-alias filter
+        sufficient for 2 kHz host sampling. Hardware validation is required.
+
+config FLOW_ACCEL_FFT_SAMPLES
+    int "FFT sample count (128, 256, 512 or 1024)"
+    range 128 1024
+    default 256
+    help
+        Startup validation accepts only powers of two. KISS FFT float C,
+        BSD-3-Clause, uses a persistent plan and out-of-place buffers.
+
+config FLOW_ACCEL_BAND_LOW_HZ
+    int "Detection-band lower limit (Hz, inclusive)"
+    range 1 999
+    default 150
+
+config FLOW_ACCEL_BAND_HIGH_HZ
+    int "Detection-band upper limit (Hz, inclusive)"
+    range 2 1000
+    default 1000
+    help
+        Must be above the lower limit and at most half the sampling frequency.
+        At least one FFT bin must fall in the band. Invalid relationships stop
+        sensing at startup, without stopping networking or erasing NVS.
+
+config FLOW_ACCEL_ON_THRESHOLD_UG
+    int "FLOW ON threshold (micro-g RMS)"
+    range 1 2000000
+    default 10000
+    help
+        10000 micro-g = 0.010 g RMS. Must be greater than OFF threshold.
+        Experimental reference value; calibrate for your pipe and mounting.
+
+config FLOW_ACCEL_OFF_THRESHOLD_UG
+    int "FLOW OFF threshold (micro-g RMS)"
+    range 1 1999999
+    default 7000
+    help
+        7000 micro-g = 0.007 g RMS. Strict > ON and < OFF comparisons, with
+        consecutive-window confirmation and no classification of invalid data.
+
+config FLOW_ACCEL_REQUIRED_WINDOWS
+    int "Required consecutive qualifying windows"
+    range 1 100
+    default 3
+
+config FLOW_ACCEL_REFERENCE_CORRECTION
+    bool "Enable dual-sensor reference power correction"
+    depends on FLOW_ACCEL_DUAL
+    default y
+
+config FLOW_ACCEL_REFERENCE_SCALE_MILLI
+    int "Reference power scale (thousandths, 1000 = 1.0)"
+    depends on FLOW_ACCEL_DUAL
+    range 0 10000
+    default 1000
+    help
+        detection RMS = sqrt(max(0, pipe power - scale * reference power)).
+        With correction disabled use pipe RMS, but both sensors must be healthy.
+
+config FLOW_ACCEL_DIAGNOSTICS
+    bool "Enable accelerometer diagnostic logging"
+    default n
+
+config FLOW_ACCEL_DIAGNOSTIC_INTERVAL_S
+    int "Diagnostic logging interval (seconds)"
+    depends on FLOW_ACCEL_DIAGNOSTICS
+    range 1 3600
+    default 5
+
+config FLOW_ACCEL_TASK_PRIORITY
+    int "Acquisition task priority (CPU1 on dual-core ESP32)"
+    range 6 21
+    default 20
+    help
+        GPTimer ISR registration occurs on the same core as this task.
+        Priority 20 is above lwIP (normally 18) and below Wi-Fi (23).
+        The task blocks between samples and yields between windows; it never
+        runs SPI, FFT or serial logging in the timer ISR. CPU frequency is
+        unchanged. Optional 240 MHz testing is a separate system setting.
+
+config FLOW_ACCEL_TIMING_DIAGNOSTICS
+    bool "Collect detailed SPI transaction timing"
+    depends on FLOW_ACCEL_DIAGNOSTICS
+    default y
+    help
+        Adds two microsecond-clock reads per SPI transaction. Window outcome,
+        wake-up, interval and FFT timing remain measured regardless. All logs
+        are rate-limited outside acquisition, including when every window fails.
+
+endmenu
 
 config FLOW_BATTERY_MOCK
     bool "Use MOCK battery readings"

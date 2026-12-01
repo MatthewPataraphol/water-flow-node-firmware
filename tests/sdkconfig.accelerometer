@@ -1,3 +1,4 @@
-# Compile the explicit not-implemented sensor boundary.
+# Native integrated SPI, single pipe accelerometer.
 CONFIG_FLOW_SENSOR_ACCELEROMETER=y
+CONFIG_FLOW_ACCEL_SINGLE=y
 # CONFIG_FLOW_BATTERY_MOCK is not set

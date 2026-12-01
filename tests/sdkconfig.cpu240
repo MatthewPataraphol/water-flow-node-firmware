@@ -1,0 +1,2 @@
+# Optional comparison profile only. Never change the user's actual local sdkconfig.
+CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y

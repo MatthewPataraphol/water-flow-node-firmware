@@ -2,6 +2,12 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "esp_err.h"
+
+#define GPIO_MODE_OUTPUT 2
+typedef struct { uint64_t pin_bit_mask; int mode; } gpio_config_t;
+esp_err_t gpio_config(const gpio_config_t *);
+esp_err_t gpio_set_level(int, unsigned);
 
 // ESP-IDF 5.5.6 ESP32 soc_caps.h masks. Package wiring is checked separately.
 #define SOC_GPIO_VALID_GPIO_MASK (UINT64_C(0xffffffffff) & \

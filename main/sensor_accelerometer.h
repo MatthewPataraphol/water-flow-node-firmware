@@ -2,6 +2,6 @@
 
 #include "esp_err.h"
 
-// Future SPI acquisition/classifier should submit ONLY determined states via
-// flow_state_report(). It must retry backpressure before submitting later data.
+// Starts native IIS3DWB acquisition/recovery. Missing hardware is retried
+// asynchronously; networking and stored-event replay remain independent.
 esp_err_t sensor_accelerometer_start(void);

@@ -1,0 +1,2 @@
+# Known-good initialization speed reported by the user; still needs timing validation.
+CONFIG_FLOW_SPI_CLOCK_HZ=4000000

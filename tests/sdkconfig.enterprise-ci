@@ -1,0 +1,6 @@
+# Deliberately nonfunctional build fixtures. Never use account credentials here.
+CONFIG_FLOW_WIFI_AUTH_ENTERPRISE=y
+CONFIG_FLOW_WIFI_ENTERPRISE_USERNAME="build-test-account"
+CONFIG_FLOW_WIFI_ENTERPRISE_PASSWORD="build-test-enterprise-password"
+CONFIG_FLOW_WIFI_ENTERPRISE_IDENTITY=""
+CONFIG_FLOW_WIFI_ENTERPRISE_SERVER_NAME=""

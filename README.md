@@ -6,14 +6,15 @@ historical events, Wi-Fi and ThingsBoard Cloud. Sensing technologies report only
 
 Uses **ESP-IDF v5.5.6**, C and the supplied FreeRTOS. Target: **esp32**, Adafruit
 ESP32 Feather V2, ESP32-PICO-V3-02, 8 MB flash, 2 MB PSRAM. This firmware fits
-internal RAM and does not require PSRAM initialization. Battery sensing, the final
-MSP430 UART protocol and accelerometer classification are unfinished hardware
+internal RAM and does not require PSRAM initialization. Native single/dual
+IIS3DWB sensing is implemented; its thresholds require physical calibration.
+Battery sensing and the final MSP430 UART protocol remain unfinished hardware
 interfaces. **Default mock mode generates test data.**
 
 ## Architecture and files
 
 ```text
-mock / UART / future SPI classifier
+mock / UART / SPI (IIS3DWB -> FFT -> classifier)
             |
    reading queue (32, RAM)
             |
@@ -43,7 +44,11 @@ Wi-Fi reconnect task --> IP --> SNTP --> verified TLS MQTT
 | `battery.c` | Explicit mock or unavailable status; future hardware boundary |
 | `sensor_mock.c` | Periodic synthetic transitions |
 | `sensor_uart.c`, `sensor_line_parser.c` | UART1 transport and replaceable temporary parser |
-| `sensor_accelerometer.c` | Future SPI/classifier boundary; returns `ESP_ERR_NOT_SUPPORTED` |
+| `sensor_accelerometer.c` | Timed acquisition task, diagnostic counters, recovery and backpressured state submission |
+| `acquisition_clock.c`, `acquisition_timing.c` | CPU-local one-shot GPTimer scheduling, window validation and reason-specific timing statistics |
+| `iis3dwb.c` | Native SPI2 driver, identity/configuration verification and XYZ acquisition |
+| `flow_classifier.c` | DC removal, Hamming/FFT band power, reference subtraction and confirmed hysteresis |
+| `board_pins.c` | Shared package-aware console/memory protection, preserving UART GPIO7/8 support |
 | `Kconfig.projbuild`, `CMakeLists.txt` | Application settings and component dependencies |
 
 Root `CMakeLists.txt` defines `water_flow_node`; `sdkconfig.defaults` provides safe
@@ -86,7 +91,7 @@ Under **Water flow node**, configure:
 | ThingsBoard device access token | Empty; enter your device's token locally |
 | Heartbeat interval | `300` seconds |
 | SNTP server | `pool.ntp.org`; change for an internal server if required |
-| Sensor source | **MOCK**; choose UART or unfinished SPI boundary explicitly |
+| Sensor source | **MOCK**; choose UART or integrated SPI sensing explicitly |
 | Mock state interval | `30` seconds |
 | Mock battery readings | Enabled for mock sensing: 3910 mV, 78%; disable for real operation |
 
@@ -331,10 +336,9 @@ lines do not create events. Replace `sensor_line_parser.c` and transport handlin
 when the ultrasonic team agrees on framing, integrity checks, source timestamps
 and acknowledgements.
 
-**SPI accelerometer:** selecting this source logs that acquisition/classification
-is unavailable while networking and stored replay continue. No IIS3DWB driver,
-SPI configuration or classifier is fabricated. Implement the sensor module after
-these interfaces are agreed.
+**SPI accelerometer:** one Feather handles both sensing and networking. Select
+single pipe sensing or dual pipe/background sensing in menuconfig; no second
+ESP32 or UART wire is required. See wiring, configuration and limitations below.
 
 Task-context producers use `flow_state_report(state)` or
 `flow_state_report_at(state, monotonic_ms)` with `esp_timer_get_time() / 1000`.
@@ -342,6 +346,240 @@ On `ESP_ERR_TIMEOUT`, retain the state and original measurement time and retry
 `flow_state_report_at()` before later data. `ESP_OK` means accepted into RAM,
 not durable yet. ISR producers need an ISR-to-task handoff. New sensing methods
 do not require cloud changes.
+
+## Integrated IIS3DWB SPI sensing
+
+The port follows the current dual-accelerometer algorithm in
+[`src/RefrenceThreshold_Current/Arduino`](https://github.com/Sopita04/Water-Runtime-Accelerometer/blob/74afaf78788432f93c1ca1f55ceb14be04b3506f/src/RefrenceThreshold_Current/Arduino),
+commit **`74afaf78788432f93c1ca1f55ceb14be04b3506f`** of
+`Sopita04/Water-Runtime-Accelerometer`. That repository is used as a mathematical
+reference and is not modified. This project remains native C/FreeRTOS ESP-IDF.
+The FFT implementation is the vendored C subset of
+[KISS FFT 131.1.0](https://github.com/mborgerding/kissfft/tree/8f47a67f595a6641c566087bf5277034be64f24d),
+BSD-3-Clause, with its copyright/license under `third_party/kissfft/`.
+No Arduino framework or component-registry download is needed.
+
+### Wiring: Feather V2 and IIS3DWB
+
+Use 3.3 V logic and a common ground. The table applies to 3.3 V-compatible
+breakouts; check the breakout's power-input label and requirements. For a bare
+IIS3DWB follow the ST supply/decoupling and reserved-pad requirements.
+Mount the pipe sensor securely on the pipe and the reference sensor on a
+representative background support, not the pipe. Mechanical mounting affects
+the calibration. The same three bus signals go to both sensors in dual mode.
+
+| Connection | ESP32 GPIO | Feather V2 physical label | Pipe IIS3DWB | Reference IIS3DWB (dual only) |
+| --- | ---: | --- | --- | --- |
+| Supply | — | `3V` | 3.3 V supply / VDD and VDD_IO | Same supply |
+| Ground | — | `GND` | GND | GND |
+| SPI clock | 5 | `SCK` | SPC / SCK | SPC / SCK |
+| SPI MOSI | 19 | `MO` | SDI / MOSI | SDI / MOSI |
+| SPI MISO | 21 | `MI` | SDO / MISO | SDO / MISO |
+| Pipe select | 33 | `D33` / `33` | CS | — |
+| Reference select | 27 | `D27` / `27` | — | CS |
+| Interrupts | — | No connection | INT1/INT2 unused | INT1/INT2 unused |
+
+These defaults match the
+[Adafruit Feather V2 pinout](https://learn.adafruit.com/adafruit-esp32-feather-v2/pinouts).
+SPI2 routes through the GPIO matrix, so the generic ESP32 default SPI pins
+18/23 are not used. CS lines idle high. GPIO5 is a boot strap; the attached
+sensor clock input must not force it low during reset. Keep wires short.
+
+The shared board guard preserves console GPIO1/3 and the PICO memory/unavailable
+pin protections described in the UART section. SPI additionally accepts only
+exposed Feather header pins and excludes onboard NeoPixel/power GPIO0/2,
+LED13, battery ADC35, button38 and flash-voltage strap GPIO12. All signals must
+be distinct; SCK/MOSI/CS must be output-capable, and MISO must be input-capable.
+The reference CS is checked only in dual mode. GPIO7/8 keep their existing
+package-aware UART handling; the sensor-source choice enables one source at a time.
+
+### Menuconfig: single and dual
+
+Run `idf.py menuconfig`, then:
+
+1. **Water flow node → Sensor source → SPI: integrated IIS3DWB accelerometer sensing**.
+2. **Water flow node → SPI accelerometer settings → Accelerometer configuration**:
+   choose **Single accelerometer (pipe)**, or
+   **Dual accelerometers (pipe and background reference)**.
+3. In **SPI accelerometer settings**, use the values below. The reference CS,
+   correction switch and scale appear only in dual mode. The diagnostic interval
+   appears only when diagnostic logging is enabled.
+4. Configure the existing Personal/Enterprise Wi-Fi mode and ThingsBoard token
+   locally as described above. Save; do not commit credentials or firmware binaries.
+
+| Setting / Kconfig symbol | Single | Dual |
+| --- | ---: | ---: |
+| SPI SCK / `FLOW_SPI_SCK_GPIO` | 5 | 5 |
+| SPI MOSI / `FLOW_SPI_MOSI_GPIO` | 19 | 19 |
+| SPI MISO / `FLOW_SPI_MISO_GPIO` | 21 | 21 |
+| Pipe CS / `FLOW_SPI_PIPE_CS_GPIO` | 33 | 33 |
+| Reference CS / `FLOW_SPI_REFERENCE_CS_GPIO` | Not used | 27 |
+| SPI clock / `FLOW_SPI_CLOCK_HZ` | 1000000 Hz, mode 0 | Same |
+| Sampling / `FLOW_ACCEL_SAMPLE_HZ` | 2000 Hz (500 us) | Same |
+| FFT / `FLOW_ACCEL_FFT_SAMPLES` | 256 | Same |
+| Band low/high / `FLOW_ACCEL_BAND_LOW_HZ`, `FLOW_ACCEL_BAND_HIGH_HZ` | 150 / 1000 Hz | Same |
+| FLOW ON / `FLOW_ACCEL_ON_THRESHOLD_UG` | 10000 micro-g RMS = 0.010 g | Same |
+| FLOW OFF / `FLOW_ACCEL_OFF_THRESHOLD_UG` | 7000 micro-g RMS = 0.007 g | Same |
+| Confirmation / `FLOW_ACCEL_REQUIRED_WINDOWS` | 3 windows | Same |
+| Reference correction / `FLOW_ACCEL_REFERENCE_CORRECTION` | Not used | Enabled |
+| Reference scale / `FLOW_ACCEL_REFERENCE_SCALE_MILLI` | Not used | 1000 = 1.0 |
+| Diagnostics / `FLOW_ACCEL_DIAGNOSTICS` | Off by default; enable for calibration | Same |
+| Diagnostic interval / `FLOW_ACCEL_DIAGNOSTIC_INTERVAL_S` | 5 seconds when enabled | Same |
+| Acquisition task priority / `FLOW_ACCEL_TASK_PRIORITY` | 20, CPU1 | Same |
+| Detailed SPI timing / `FLOW_ACCEL_TIMING_DIAGNOSTICS` | Enabled when diagnostics enabled | Same |
+
+All symbols have the `CONFIG_` prefix in sdkconfig. Existing
+`CONFIG_FLOW_SENSOR_ACCELEROMETER` is preserved. MOCK remains the project default.
+To return to testing, change **Water flow node → Sensor source** to **MOCK**,
+or **UART** with RX `7`, TX `-1`, baud `115200`; SPI settings then disappear.
+
+### Mathematics, timing and faults
+
+Each valid window collects XYZ in g with +/-2 g sensitivity **0.000061 g/LSB**.
+For each axis, remove its mean, apply the symmetric Hamming window
+`0.54 - 0.46*cos(2*pi*i/(N-1))`, and run an unscaled forward FFT.
+Sum `|FFT[k]|^2` within the inclusive band, double positive-frequency bins except
+Nyquist, divide by `N*N*mean(window^2)`, then add the three axes' powers in g^2.
+Single mode uses `sqrt(pipe_power)`. Dual correction uses
+`sqrt(max(0, pipe_power - scale*reference_power))`; disabled correction uses
+pipe RMS but still requires a healthy reference sensor in dual mode.
+
+FLOW requires RMS strictly above ON for three consecutive valid windows;
+NO_FLOW requires RMS strictly below OFF for three. Other windows reset the
+qualifying count and keep the state. The internal initial hysteresis state is
+NO_FLOW, matching the reference; it is reported only after a valid window,
+and FLOW still requires confirmation. Invalid windows report no state and break
+confirmation. The state task retains its existing baseline/duplicate filtering.
+
+The dedicated task runs on core 1 (core 0 for a unicore build), configurable
+priority **20**, with a 6144-byte stack. It registers its GPTimer ISR on that same
+core. A free-running 1 MHz hardware counter supplies absolute sample deadlines;
+one-shot alarm interrupts send ISR-safe task notifications. No SPI, FFT or logs
+run in the ISR. The task blocks until each alarm, then performs short native SPI
+polling transfers. Each device reserves the bus for its own status+XYZ reads,
+and releases it before switching to the other chip select.
+
+The alarm is disarmed before FFT, logging, recovery and backpressure. The counter
+keeps running without periodic interrupts, and every window gets a fresh absolute
+starting deadline. Old notifications are drained at the boundary; unexpected
+notifications during a window are rejected. There are no catch-up samples.
+FFT/window/plan and XYZ buffers allocate once; approximately 11 KB single / 14 KB
+dual plus stack/TCB, counters and driver/timer overhead are needed at N=256.
+N=1024 uses more RAM. PSRAM is not required. Six FFTs run sequentially in dual mode.
+
+At 1 MHz, two sensors' status+XYZ transfers need at least **144 us** of wire
+time per 500 us sample period, or **36 us at 4 MHz**, plus driver/scheduling
+overhead. The user reported frequent overruns with the previous software-timer
+implementation at both speeds. CPU load and timing of this replacement have
+**not yet been measured on hardware**. Every sample is checked
+against its deadline and preceding sample: lateness/jitter above 25% of a period
+(125 us at 2 kHz), variable per-sensor read-completion intervals/phase,
+stale/lost notifications, late alarm arming, or completion beyond the next
+sample deadline invalidate the whole window. The task counts overruns and yields
+one FreeRTOS tick between windows. Processing/logging create gaps between 128 ms
+windows; confirmation latency is at least 384 ms with the defaults, plus gaps.
+Read-completion timestamps bound host scheduling/SPI timing; they are not native
+sensor data-ready timestamps and cannot remove the native-ODR sampling uncertainty.
+
+WHO_AM_I (`0x7b`) and critical configuration registers are verified at startup
+and both ends of every window. Missing fresh data, bus errors, bad readback and
+full-scale clipping invalidate a window. Startup failures retry every five
+seconds. Three consecutive sensor/data failures reinitialize both sensors;
+timing misses skip windows without repeatedly resetting healthy hardware.
+There is no reboot loop or dual-to-single fallback. No invalid data becomes
+NO_FLOW. Wi-Fi, heartbeats and previously buffered MQTT replay continue.
+
+`flow_state_report_at()` receives the last XYZ read's monotonic completion time.
+If its queue is full, acquisition stops while that exact state/time is retried;
+later observations cannot overtake it. The pending observation is still RAM and
+can be lost on power loss before NVS commit. Sensing is unobserved during long
+backpressure/fault/recovery gaps. MQTT, NVS, telemetry keys and dashboard behavior
+remain unchanged; raw acceleration/FFT data is never sent to ThingsBoard.
+
+### Aliasing and calibration limitations
+
+The [IIS3DWB datasheet](https://www.st.com/resource/en/datasheet/iis3dwb.pdf)
+(DS12569 Rev 8, sections 9.11–9.17) confirms fixed native ODR about 26.667 kHz,
+`CTRL1_XL=0xa2` (+/-2 g, LPF2), `CTRL3_C=0x44` (BDU/auto-increment), and
+`CTRL8_XL=0x40` (LPF2 ODR/20, about 1333 Hz). Those reference settings are kept;
+the driver additionally resets/verifies the sensor, explicitly selects XYZ and
+disables I2C. The 1333 Hz cutoff exceeds the 1000 Hz host Nyquist limit, so
+out-of-band vibration can alias into the detection band. Software reads select
+native output samples; they are not FIFO-based anti-aliased decimation. The two
+sensors are read sequentially and are not synchronized in phase.
+
+A future improvement is native-ODR FIFO acquisition with a designed low-pass
+filter and decimation, or a lower LPF2 cutoff with a reduced detection band and
+fresh calibration. For example, ODR/45 is about 593 Hz and would attenuate the
+current upper band; changing it is an algorithm/calibration change, not a drop-in
+fix. No such change is silently applied here. Timer/driver jitter acceptance and
+Wi-Fi coexistence still require measurement on the actual board.
+
+Enable diagnostics and record pipe/reference/detection RMS for controlled
+no-flow, known flow rates and external vibration, using the final mounting.
+Choose ON above measured background and OFF below ON with useful separation;
+enter micro-g RMS (multiply g RMS by 1000000). Adjust confirmation and reference
+scale only with measured evidence. Current defaults are experimental, not a
+validated production calibration. Verify temperature, clipping and aliasing too.
+
+Expected monitor messages (format examples; measured values vary):
+
+```text
+sensor_accel: Sensor mode: SPI IIS3DWB dual; SCK=5 MO=19 MI=21 CS=33/27 clock=1000000Hz mode0
+iis3dwb: Pipe WHO_AM_I=0x7b (expected 0x7b)
+iis3dwb: Reference WHO_AM_I=0x7b (expected 0x7b)
+sensor_accel: IIS3DWB ready: dual (both sensors required), +/-2g, CTRL1=0xa2 CTRL3=0x44 CTRL8=0x40
+sensor_accel: Pipe RMS=... g Ref RMS=... g Detection RMS=... g Peak=... Hz FLOW
+sensor_accel: Acquisition: CPU1 priority=20 GPTimer 1MHz one-shot IRQ2, polling SPI; CPU frequency unchanged
+sensor_accel: windows attempts=... valid=... invalid=... valid_pct=... samples=.../256 reason=... stale_drained=...
+sensor_accel: failures clock=... notify_timeout=... stale=... wake_late=... arm_late=... missed=... read_deadline=... jitter=... window_timeout=...
+sensor_accel: us avg/max wake=... irq=... notify=... arm_late=... spi=... pair=... interval_error=...
+sensor_accel: acquire=...us FFT_avg/max=...us effective_hz=... core=1 priority=20 stack_free=...B heap_free=...B
+```
+
+Diagnostics are local and rate-limited (default five seconds), outside sampling.
+Errors are also rate-limited. Single mode omits the reference RMS. Unplugged
+hardware produces an initialization/invalid-window message, not a fabricated state.
+Counters and diagnostics also print when no window succeeds. Detailed SPI timing
+adds two clock reads per transaction and can be disabled while retaining window
+validation. See [the acquisition timing investigation and next hardware test](docs/acquisition-timing.md)
+for verified defects, hypotheses, all failure reasons and diagnostic definitions.
+
+### Configure, build, flash and monitor manually
+
+From this repository in the **ESP-IDF v5.5.6 exported PowerShell environment**:
+
+```powershell
+idf.py --version
+# Keep the existing esp32 target and local sdkconfig/credentials.
+idf.py -B build "-DSDKCONFIG=sdkconfig" "-DIDF_TARGET=esp32" menuconfig
+idf.py -B build build
+# Only when you are ready: replace COMx with your board's port.
+idf.py -B build -p COMx flash
+idf.py -B build -p COMx monitor
+```
+
+Do not run `erase-flash`; existing NVS/partitions are preserved. No automated
+flash/erase/commit/push is part of this integration. For repeatable compile-only
+validation with isolated fake credentials:
+
+```powershell
+python tests/run_host_tests.py
+$env:IDF_PY_BUILD_JOBS = "1"
+python tests/build_matrix.py
+# Optional single profile:
+python tests/build_matrix.py --profile spi-dual-enterprise
+# Optional 4 MHz SPI / 240 MHz CPU comparison, fake credentials only:
+python tests/build_matrix.py --profile spi-dual-4mhz-240-personal
+```
+
+The matrix uses ignored `sdkconfig.local.matrix-*`, `build-matrix-*` directories
+and logs, plus `build-matrix-results/results.json`; it preserves the real
+`sdkconfig`. Do not deploy its deliberately nonfunctional test credentials.
+See [validation documentation](docs/validation.md) for build sizes/results and
+the hardware-validation checklist. Future power work may use FIFO/interrupt
+batching, tuned CPU frequency or coordinated networking; deep sleep and Wi-Fi
+duty cycling are not implemented in this change.
 
 ## Verification
 
@@ -353,7 +591,7 @@ python tests/run_host_tests.py
 
 Tests compile the actual state worker, NVS store, parser, MQTT worker and Wi-Fi
 authentication layer with `-Wall -Wextra -Werror` and deterministic API fakes.
-Eleven pipeline/MQTT groups
+Twelve pipeline/MQTT groups
 cover baseline/deduplication, timestamps, FIFO/full queue, reboot/counters, storage
 failure and checkpoint/deletion power-loss boundaries, unresolved/corrupt records,
 backpressure, parser recovery, reconnect/in-flight handling, publication failure,
@@ -365,6 +603,13 @@ Four UART pin-validation groups additionally check PICO GPIO7/8, protected
 memory/console/unavailable pins, GPIO capability masks, RX/TX overlap and disabled
 TX, and conservative behavior on other/unknown package IDs.
 These use synthetic inputs without any real network/account credentials.
+Accelerometer tests additionally execute the actual SPI driver, classifier and
+sensor task with deterministic hardware/timer fakes: pin validation, register
+verification, signed XYZ conversion, fault recovery, late/incomplete windows,
+queue retries, and single/dual/correction-disabled operation. An independent
+double-precision DFT reproduces the sensing reference mathematics and checks
+FFT normalization, all supported lengths, band selection, XYZ addition and the
+Nyquist bin. Synthetic classifications also traverse the actual state/NVS code.
 Fakes do not emulate flash GC, real concurrent
 scheduling, radio, TLS or ThingsBoard. See [validation results](docs/validation.md)
 for exact ESP32 build commands, image sizes and test scope.
@@ -385,8 +630,8 @@ When physical flashing is available, test on a **test device**:
 
 - Finalize MSP430/EVM430-FR6047 framing, electrical interface, pins, flow control,
   sensor availability and timestamp ownership.
-- Implement SPI accelerometer acquisition and a validated flow classifier;
-  define arbitration if ultrasonic and accelerometer sources run together.
+- Validate SPI acquisition timing, filtering and flow calibration on the mounted
+  hardware; define arbitration if sensing sources ever run together.
 - Define battery divider/monitor, ADC configuration, calibration and charge curve;
   implement the unavailable branch in `battery_read()`.
 - Resolve pre-sync reboot timestamps with an RTC or agreed cloud policy; add a

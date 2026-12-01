@@ -1,12 +1,14 @@
 // Runs the actual storage, state worker and parser with deterministic fakes.
 // The NVS fake models atomic individual key writes, not flash/GC behavior.
 #include <assert.h>
+#include <math.h>
 #include <setjmp.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include "event_storage.h"
 #include "flow_state.h"
+#include "flow_classifier.h"
 #include "sensor_line_parser.h"
 #include "freertos/queue.h"
 #include "freertos/semphr.h"
@@ -246,10 +248,49 @@ static void test_parser(void)
     puts("PASS: UART exact lines, CRLF, fragmented input, binary and overlong-line recovery");
 }
 
+static void test_classifier_pipeline(void)
+{
+    reset(); synced=true; assert(flow_state_start(3)==ESP_OK);
+    flow_classifier_config_t config={.sample_hz=2000, .fft_samples=256,
+        .band_low_hz=150, .band_high_hz=1000, .on_threshold_ug=10000,
+        .off_threshold_ug=7000, .required_windows=3};
+    flow_classifier_t *classifier=NULL;
+    assert(flow_classifier_create(&config,&classifier)==ESP_OK);
+    float xyz[768]={0};
+    flow_classifier_result_t result;
+    assert(flow_classifier_process(classifier,xyz,NULL,256,&result)==ESP_OK);
+    assert(flow_state_report_at(result.state,100)==ESP_OK); drain();
+    assert(event_storage_last_state()==FLOW_STATE_NO_FLOW && event_storage_count()==0);
+    for(unsigned i=0;i<256;++i) xyz[i]=(float)(.02*sin(2*3.14159265358979323846*40*i/256));
+    for(unsigned i=0;i<3;++i) {
+        assert(flow_classifier_process(classifier,xyz,NULL,256,&result)==ESP_OK);
+        assert(flow_state_report_at(result.state,200+i*128)==ESP_OK);
+    }
+    drain();
+    flow_event_t stored;
+    assert(event_storage_count()==1 && event_storage_peek(&stored)==ESP_OK);
+    assert(stored.state==FLOW_STATE_FLOW && stored.monotonic_ms==456 && stored.timestamp_ms==1800000000456LL);
+    // Saturate the real state queue with duplicates; retain a confirmed OFF
+    // observation and its timestamp while actual worker/storage drains it.
+    for(unsigned i=0;i<32;++i) assert(flow_state_report_at(FLOW_STATE_FLOW,500+i)==ESP_OK);
+    memset(xyz,0,sizeof(xyz));
+    for(unsigned i=0;i<3;++i) assert(flow_classifier_process(classifier,xyz,NULL,256,&result)==ESP_OK);
+    assert(result.state==FLOW_STATE_NO_FLOW);
+    assert(flow_state_report_at(result.state,900)==ESP_ERR_TIMEOUT);
+    drain(); assert(flow_state_report_at(result.state,900)==ESP_OK); drain();
+    assert(event_storage_count()==2);
+    assert(event_storage_ack(stored.sequence)==ESP_OK);
+    assert(event_storage_peek(&stored)==ESP_OK && stored.state==FLOW_STATE_NO_FLOW && stored.monotonic_ms==900);
+    assert(stored.timestamp_ms==1800000000900LL);
+    flow_classifier_destroy(classifier);
+    puts("PASS: synthetic FFT classification through real state queue/NVS, duplicate filtering and backpressured timestamp");
+}
+
 int main(void)
 {
     test_state_changes(); test_recovery_and_full(); test_failure_and_power_loss();
     test_unsynchronized_events(); test_invalid_record(); test_backpressure(); test_parser();
-    puts("All 7 host test groups passed.");
+    test_classifier_pipeline();
+    puts("All 8 host test groups passed.");
     return 0;
 }
